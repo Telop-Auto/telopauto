@@ -11,6 +11,7 @@ WhisperX 本体を使わないので、NumPy などのバージョン固定が�
 
 from __future__ import annotations
 
+import os
 from typing import Callable, Dict, List, Optional
 
 import numpy as np
@@ -109,12 +110,41 @@ def _fill_unknown(chars: List[Char], known: List[bool], seg_start: float, seg_en
         i = j
 
 
+def _no_background_conversion() -> None:
+    """transformers が裏で model.safetensors を取りにいくのを止める。
+
+    ALIGN_MODEL には pytorch_model.bin しかないため、transformers は読み込んだあと
+    裏のスレッド(auto_conversion)で、変換 PR の model.safetensors(約1.3GB)を
+    もう一度ダウンロードする。Colab は毎回まっさらなので、毎回2回分の時間がかかる。
+    ・transformers 4.5x〜5.x: 環境変数 DISABLE_SAFETENSORS_CONVERSION で止まる
+    ・それより古い版: 環境変数を見ないので、裏のスレッドから呼ばれるものだけ何もしない
+      (結果は使われないので、読み込みには影響しない)
+    """
+    os.environ.setdefault("DISABLE_SAFETENSORS_CONVERSION", "true")
+    try:
+        import transformers.modeling_utils as mu
+    except Exception:
+        return
+    original = getattr(mu, "auto_conversion", None)
+    if original is None or getattr(original, "_telopauto_skip", False):
+        return
+
+    def auto_conversion(*args, **kwargs):
+        if kwargs.get("ignore_errors_during_conversion"):
+            return None, None, False  # 裏のスレッドからの呼び出し
+        return original(*args, **kwargs)
+
+    auto_conversion._telopauto_skip = True
+    mu.auto_conversion = auto_conversion
+
+
 class Aligner:
     def __init__(self, device: str, log: Log = print):
         import torch
         from transformers import Wav2Vec2ForCTC, Wav2Vec2Processor
 
         log("文字タイムコード用モデルを読み込んでいます...")
+        _no_background_conversion()
         self.torch = torch
         self.device = device
         self.processor = Wav2Vec2Processor.from_pretrained(ALIGN_MODEL)
