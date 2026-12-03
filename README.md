@@ -1,4 +1,4 @@
-# Telop Auto V2.0
+# Telop Auto V2.0.1
 ## テロップ自動生成ツール
 
 Whisper(音声認識)と Gemini(校正)を使用して、音声・動画ファイルから SRT 字幕ファイルを自動生成します。
@@ -14,6 +14,12 @@ Whisper(音声認識)と Gemini(校正)を使用して、音声・動画ファ�
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Telop-Auto/telopauto/blob/main/Telop_Auto_v2_0.ipynb)
 
 📖 **はじめての方は、まずマニュアルをご覧ください:[Telop Auto ご利用ガイド(PDF)](https://github.com/Telop-Auto/telopauto/blob/main/Telop_Auto_Manual_v2_0.pdf)**
+
+---
+
+## 🆕 V2.0.1 の変更点
+- 文字タイムコード用のモデルを毎回2回ダウンロードしていたのを止め、準備が速くなりました
+- GPU が使えないときの案内に、Colab の無料 GPU の利用上限に達している場合の対処を追加しました
 
 ---
 
