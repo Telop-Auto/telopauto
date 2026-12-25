@@ -61,11 +61,104 @@ def join_segments(segments: List[dict]) -> List[Char]:
         if stream:
             last = stream[-1]["c"]
             gap = chars[0]["s"] - stream[-1]["e"]
-            if last not in PUNCT and gap >= LONG_PAUSE:
+            if last not in PUNCT and gap >= LONG_PAUSE and not _continues(text_of(chars), text_of(stream[-12:])):
                 t = stream[-1]["e"]
                 stream.append({"c": "。", "s": t, "e": t})
         stream.extend(chars)
     return stream
+
+
+def _continues(next_text: str, prev_text: str = "") -> bool:
+    """次の区間が前の言葉の続き(「っていう感じ」「ということ」「ね」)で始まるか。
+
+    この場合は、間が長くても文を切らない(切ると「っていう〜」から始まるテロップになる)。
+    """
+    head = next_text.lstrip(" 　、")[:12]
+    if not head or head.startswith(CONJ_LIKE):
+        return False
+    from .bunsetsu import analyze  # janome は「なって」「ともう」を誤って区切るので Sudachi で見る
+
+    ms = [m for m in analyze(head) if m.pos not in ("空白", "補助記号")]
+    if not ms:
+        return False
+    m = ms[0]
+    if m.pos in ("助詞", "助動詞"):
+        return True
+    if m.pos == "動詞" and m.pos1 == "非自立可能":
+        # 「なって」「らっしゃる」は続きだが、「やった方が」「あるのかも」は話者が替わった新しい文のことがある。
+        # 前の文が言い切り(「〜ですね」「〜ますよね」)で終わっているときは続きとみなさない
+        return not _ends_complete(prev_text)
+    return False
+
+
+def _ends_complete(text: str) -> bool:
+    from .bunsetsu import analyze
+
+    ms = [m for m in analyze(text.rstrip(" 　、。？！?!")[-12:]) if m.pos not in ("空白", "補助記号")]
+    if not ms:
+        return False
+    m = ms[-1]
+    return (m.pos == "助詞" and m.pos1 == "終助詞") or (m.pos == "助動詞" and m.surface in ("です", "ます", "た", "だ"))
+
+
+# 文頭の接続詞(助詞・助動詞と同じ字で始まるが、前の文の続きではない)
+CONJ_LIKE = ("でも", "だって", "だから", "で、", "では", "でね", "だけど", "だが", "ですから")
+
+
+# 言い直しなどで切れた短い切れ端(「今の」「人が」「その」)は、次の文につなげる
+FRAGMENT_MAX_CHARS = 5
+FRAGMENT_MAX_GAP = 3.0
+FRAGMENT_TAILS = ("の", "が", "を", "に", "は", "も", "と", "で")
+FRAGMENT_WORDS = {"その", "この", "あの", "そんな", "こんな", "あんな", "どの"}
+
+
+def _is_fragment(sent: List[Char]) -> bool:
+    text = text_of(sent).strip(" 　、。")
+    if not text or len(text) > FRAGMENT_MAX_CHARS:
+        return False
+    if text in FRAGMENT_WORDS:
+        return True
+    toks = tokenize(text)
+    if not toks:
+        return False
+    last = toks[-1]
+    # 「今の」「人が」(助詞で終わる)・「その」(連体詞)。「こんにちは」のような感動詞は除く
+    return last.pos == "連体詞" or (last.pos == "助詞" and last.surface in FRAGMENT_TAILS)
+
+
+def merge_continuations(sentences: List[List[Char]]) -> List[List[Char]]:
+    """前の言葉の続き(「なって」「ね」「ともう一人」)で始まる文を、前の文の後ろにつなげる。"""
+    out: List[List[Char]] = []
+    for sent in sentences:
+        if out and _continues(text_of(sent), text_of(out[-1])):
+            prev = out[-1]
+            pv = [c for c in prev if c["c"] not in PUNCT]
+            sv = [c for c in sent if c["c"] not in PUNCT]
+            if pv and sv and sv[0]["s"] - pv[-1]["e"] < FRAGMENT_MAX_GAP:
+                out[-1] = [c for c in prev if c["c"] not in "。？！?!"] + sent
+                continue
+        out.append(sent)
+    return out
+
+
+def merge_fragments(sentences: List[List[Char]]) -> List[List[Char]]:
+    """短い切れ端の文を次の文の頭につなげる(切れ端の後ろの「。」は外す)。"""
+    out: List[List[Char]] = []
+    carry: List[Char] = []
+    for i, sent in enumerate(sentences):
+        sent = carry + sent
+        carry = []
+        nxt = sentences[i + 1] if i + 1 < len(sentences) else None
+        if nxt and _is_fragment(sent):
+            visible = [c for c in sent if c["c"] not in PUNCT]
+            nxt_visible = [c for c in nxt if c["c"] not in PUNCT]
+            if visible and nxt_visible and nxt_visible[0]["s"] - visible[-1]["e"] < FRAGMENT_MAX_GAP:
+                carry = [c for c in sent if c["c"] not in "。？！?!"]
+                continue
+        out.append(sent)
+    if carry:
+        out.append(carry)
+    return out
 
 
 def _is_start(t) -> bool:
@@ -169,4 +262,4 @@ def build_sentences(segments: List[dict], prefilter=None) -> List[List[Char]]:
                 sent = prefilter(sent)
             if text_of(sent).strip(" 、。"):
                 sentences.append(sent)
-    return sentences
+    return merge_fragments(merge_continuations(sentences))

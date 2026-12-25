@@ -3,23 +3,30 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Sequence
+from typing import Optional, List, Sequence
 
 from .chars import Char, strip_edges, text_of
-from .linebreak import INF, boundary_costs, display_len, display_text, wrap
+from .linebreak import INF, NO_LINE_END, NO_LINE_START, display_len, display_text
 
-# ブロックを1つ増やすコスト(少ないブロックで収まるならそちらを選ぶ)
-BLOCK_PENALTY = 4.0
-# 1行の文字数 × この割合より短いブロックは避ける(「一人旅とか」だけの1枚など)
-SHORT_BLOCK_RATIO = 0.4
-SHORT_BLOCK_WEIGHT = 1.0
-# ブロックの長さをそろえる重み(目標は上限の75%)。
-# 同程度の区切り方が複数あるとき、極端に長い/短いブロックができない方を選ぶ
-BLOCK_BALANCE_WEIGHT = 0.02
-BLOCK_TARGET_RATIO = 0.75
+# ---- 区切り方の重み(v2.1 で作り直し) ----
+# 改行もテロップの区切りも「文節の切れ目」でだけ行い、切れ目ごとの「切れにくさ」s(bunsetsu.py)で選ぶ。
+# テロップの区切りは改行よりずっと重く見る(文の途中でテロップが替わると読みにくいため)。
+LINE_W = 0.6         # 改行のコスト: s^1.5 × LINE_W
+BLOCK_W = 1.0        # テロップの区切りのコスト: s^1.7 × BLOCK_W
+BLOCK_PENALTY = 3.0  # テロップを1枚増やすコスト(少ない枚数で収まるならそちらを選ぶ)
+BALANCE_W = 0.25     # 2行の長さの差 1文字あたり
+SHORT_LINE = 4       # これより短い行(1行の文字数の 1/4 以上)は避ける
+SHORT_LINE_PENALTY = 4.0
+SHORT_BLOCK_RATIO = 0.3   # 1枚の上限 × この割合(最低6文字)より短いテロップは避ける(文末・読点の後は除く)
+SHORT_BLOCK_W = 3.0
+NATURAL_END = 1.0    # 切れにくさがこれ以下なら、短いテロップでも自然な区切り
 # 区切り位置の無音1秒あたりのボーナス(無音のところで分けやすくする)
 GAP_BONUS_PER_SEC = 4.0
 GAP_BONUS_MAX_SEC = 1.0
+# 文節でどうしても収まらないとき(1行より長い語など)に、文字の間で切るコスト
+CHAR_CUT = 20.0
+# janome では語の途中になる Sudachi の文節の切れ目を、2段目で使うときの切れにくさ(下限)
+JANOME_DISAGREE = 6.0
 
 
 @dataclass
@@ -41,8 +48,47 @@ def _gap(chars: List[Char], i: int) -> float:
     return max(0.0, chars[i]["s"] - chars[i - 1]["e"])
 
 
-def _relax(costs: List[float]) -> List[float]:
-    return [100.0 if c == INF else c for c in costs]
+def _janome_boundaries(text: str) -> set:
+    from .linebreak import tokenize
+
+    return {t.start for t in tokenize(text)} | {len(text)}
+
+
+def cut_strengths(
+    text: str, max_chars: int, protected_words: Sequence[str] = (), janome_disagree: Optional[float] = None
+) -> dict:
+    """切ってよい位置 → 切れにくさ。ここに無い位置では切らない。
+
+    janome_disagree: None なら janome で語の途中になる位置は使わない。
+    数値なら、その位置もこの切れにくさ(以上)で使う(どこでも収まらないときの2段目)。
+    """
+    from .bunsetsu import bunsetsu, inner_costs, soft_fixed_floor, strength
+
+    bs = bunsetsu(text, protected_words)
+    out = {}
+    for a, b in zip(bs, bs[1:]):
+        out[b.start] = strength(a, b)
+    for pos, v in soft_fixed_floor(text).items():
+        if pos in out:
+            out[pos] = max(out[pos], v)
+    # 1行に入らない長い文節だけは、中で切ってもよい(高いコスト)
+    for b in bs:
+        if display_len(text[b.start:b.end]) > max_chars:
+            for pos, c in inner_costs(b, max_chars).items():
+                out.setdefault(pos, c)
+    # もう一つの解析(janome)でも語の切れ目になっている位置だけを使う(解析の誤りで語の途中を切らないため)
+    jb = _janome_boundaries(text)
+    for pos in list(out):
+        if pos not in jb and text[pos - 1] not in "、。 　" and text[pos] not in "、。 　":
+            if janome_disagree is None:
+                del out[pos]
+            else:
+                out[pos] = max(out[pos], janome_disagree)
+    # 行頭・行末の禁則
+    for pos in list(out):
+        if not 0 < pos < len(text) or text[pos] in NO_LINE_START or text[pos - 1] in NO_LINE_END:
+            del out[pos]
+    return out
 
 
 def split_sentence(
@@ -50,94 +96,110 @@ def split_sentence(
     settings: LayoutSettings,
     protected_words: Sequence[str] = (),
 ) -> List[dict]:
-    """1文をブロックに分け、各ブロックを改行する。
+    """1文をテロップ(ブロック)に分け、各テロップを改行する。
 
     戻り値: [{"lines": [...], "chars": [...]}]
     """
     chars = strip_edges(chars)
     text = text_of(chars)
-    n = len(text)
-    if n == 0:
+    if not text:
         return []
-
-    costs = boundary_costs(text, protected_words)
-    result = _partition(chars, text, costs, settings)
+    mc = settings.max_chars_per_line
+    s = cut_strengths(text, mc, protected_words)
+    result = _partition(chars, text, s, settings)
     if result is None:
-        # 登録語が長すぎるなどで収まらない場合は禁則を緩めて再計算
-        result = _partition(chars, text, _relax(costs), settings)
+        # janome の解析の誤り(「かそう」を火葬、「なきゃいけないみたいな」を未知語など)で
+        # 切れる所が足りないときは、Sudachi の文節の切れ目を janome に関係なく使う
+        s = cut_strengths(text, mc, protected_words, janome_disagree=JANOME_DISAGREE)
+        result = _partition(chars, text, s, settings)
+    if result is None:
+        # 文節では収まらない(1行より長い語など): 文字の間も高いコストで許す
+        for p in range(1, len(text)):
+            if p not in s and text[p] not in NO_LINE_START:
+                s[p] = CHAR_CUT
+        result = _partition(chars, text, s, settings)
     if result is None:
         result = _hard_cut(chars, text, settings)
     return result
 
 
-def _partition(chars, text, costs, settings: LayoutSettings):
+def _wrap(text: str, s: dict, a: int, b: int, max_chars: int, max_lines: int):
+    """text[a:b] を max_lines 行以内に改行する。戻り値 (コスト, [改行位置...])。収まらなければ INF。"""
+    length = display_len(text[a:b])
+    if length <= max_chars:
+        return 0.0, []
+    if max_lines < 2:
+        return INF, []
+    short = max(SHORT_LINE, round(max_chars * 0.25))
+    best = (INF, [])
+    for k in sorted(p for p in s if a < p < b):
+        l1 = display_len(text[a:k])
+        if l1 == 0:
+            continue
+        if l1 > max_chars:
+            break
+        sub, rest = _wrap(text, s, k, b, max_chars, max_lines - 1)
+        if sub == INF:
+            continue
+        cost = s[k] ** 1.5 * LINE_W + sub
+        if not rest:
+            l2 = display_len(text[k:b])
+            cost += BALANCE_W * abs(l1 - l2)
+            if min(l1, l2) < short:
+                cost += SHORT_LINE_PENALTY
+        if cost < best[0]:
+            best = (cost, [k] + rest)
+    return best
+
+
+def _partition(chars, text, s: dict, settings: LayoutSettings):
+    """テロップの区切り方を動的計画法で選ぶ。収まらなければ None。"""
     n = len(text)
     limit = settings.block_limit
     max_chars = settings.max_chars_per_line
     max_lines = settings.lines
-
-    short_block = max(4, round(max_chars * SHORT_BLOCK_RATIO))
-    cuts = [i for i in range(1, n) if costs[i] != INF]
-    points = [0] + cuts + [n]
-    index_of = {p: k for k, p in enumerate(points)}
+    short_block = min(limit, max(6, round(limit * SHORT_BLOCK_RATIO)))
+    points = [0] + sorted(p for p in s if 0 < p < n) + [n]
 
     best = [INF] * len(points)
-    back = [-1] * len(points)
-    lines_of = [None] * len(points)
+    back = [None] * len(points)
     best[0] = 0.0
-
     for jk in range(1, len(points)):
         j = points[jk]
         for ik in range(jk - 1, -1, -1):
             i = points[ik]
-            if best[ik] == INF:
-                continue
-            seg = text[i:j]
-            length = display_len(seg)
+            length = display_len(text[i:j])
             if length > limit:
-                # これより前から始めるとさらに長くなるので打ち切り
-                if display_len(text[i:j]) > limit * 2:
-                    break
+                break  # これより前から始めるとさらに長くなる
+            if best[ik] == INF or length == 0:
                 continue
-            if length == 0:
-                continue
-            wcost, wlines = wrap(seg, costs, i, max_chars, max_lines)
+            wcost, cuts = _wrap(text, s, i, j, max_chars, max_lines)
             if wcost == INF:
                 continue
             cost = best[ik] + wcost + BLOCK_PENALTY
-            # 短いブロックは避ける。ただし文末や句読点・応答の後で自然に切れる場合は除く(「ああなるほど」)
-            natural_end = j == n or costs[j] == 0.0
+            # 文末や読点の後なら短いテロップでもよい(ただし「まあ」「はい」だけの2文字のテロップは避ける)
+            natural_end = j == n or s.get(j, INF) <= 0.0 or (s.get(j, INF) <= NATURAL_END and length >= 4)
             if length < short_block and not natural_end:
-                cost += (short_block - length) * SHORT_BLOCK_WEIGHT
-            cost += BLOCK_BALANCE_WEIGHT * (limit * BLOCK_TARGET_RATIO - length) ** 2
+                cost += (short_block - length) * SHORT_BLOCK_W
             if i > 0:
-                cut = costs[i] * 1.5
-                cut -= GAP_BONUS_PER_SEC * min(_gap(chars, i), GAP_BONUS_MAX_SEC)
-                cost += cut
+                cost += s[i] ** 1.7 * BLOCK_W - GAP_BONUS_PER_SEC * min(_gap(chars, i), GAP_BONUS_MAX_SEC)
             if cost < best[jk]:
                 best[jk] = cost
-                back[jk] = ik
-                lines_of[jk] = wlines
+                back[jk] = (ik, cuts)
 
     if best[-1] == INF:
         return None
-
     blocks = []
     jk = len(points) - 1
     while jk > 0:
-        ik = back[jk]
+        ik, cuts = back[jk]
         i, j = points[ik], points[jk]
-        blocks.append({"lines": lines_of[jk], "start": i, "end": j})
+        edges = [i] + cuts + [j]
+        lines = [display_text(text[x:y]) for x, y in zip(edges, edges[1:])]
+        blocks.append({"lines": [l for l in lines if l], "chars": chars[i:j]})
         jk = ik
     blocks.reverse()
-    return [
-        {
-            "lines": [display_text(l) for l in b["lines"] if display_text(l)],
-            "chars": chars[b["start"] : b["end"]],
-        }
-        for b in blocks
-        if display_text(text[b["start"] : b["end"]])
-    ]
+    return [b for b in blocks if b["lines"]]
 
 
 def _hard_cut(chars, text, settings: LayoutSettings):
