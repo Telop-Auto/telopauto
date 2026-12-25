@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "telopauto"
-version = "2.0.2"
+version = "2.1.0"
 description = "音声から日本語字幕(SRT)を自動生成する Telop Auto の処理本体"
 requires-python = ">=3.9"
 # PyTorch / NumPy / transformers は Colab に入っているものをそのまま使う
@@ -12,6 +12,8 @@ requires-python = ">=3.9"
 dependencies = [
     "faster-whisper>=1.1",
     "janome>=0.5",
+    "sudachipy>=0.6.8",
+    "sudachidict_core>=20240409",
     "google-genai>=1.0",
 ]
 

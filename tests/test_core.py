@@ -109,6 +109,52 @@ def test_suru_verb_not_split():
     assert lines == ["スタッフさんとかお客様に協力してもらって", "写真を撮ってもらったり"]
 
 
+def _all_cuts(text, settings):
+    """全てのテロップの区切り・改行の位置を「前|後」の形で返す。"""
+    blocks = split_sentence(make_chars(text, 0, 10), settings)
+    flat = "".join("".join(b["lines"]) for b in blocks)
+    cuts, pos = [], 0
+    for b in blocks:
+        for line in b["lines"]:
+            pos += len(line)
+            if pos < len(flat):
+                cuts.append(flat[:pos][-6:] + "|" + flat[pos:pos + 6])
+    return cuts
+
+
+@pytest.mark.parametrize("settings", [LayoutSettings(20, 2, 40), LayoutSettings(16, 2, 32), LayoutSettings(13, 1, 13)])
+@pytest.mark.parametrize("text,bad", [
+    # v2.0 の実際の SRT で言葉の途中で切れていたもの
+    ("高市さんの候補者の自民党の候補者のビラだけじゃなくていったら自由にどこに置くか", ["候補|者"]),
+    ("佐藤さんはこの1年をどういうふうに見ていらっしゃいますか", ["どう|いう", "ふう|に"]),
+    ("今日はちょっと日本国内のことについてお話を伺っていきたいと思います", ["日本|国内", "につ|いて", "に|ついて"]),
+    ("本日は高市政権から1年今後の国会はどうなるのか皆さんとお話ししていきたいと思います", ["政|権", "から|1年", "どう|なる"]),
+    ("もうもうすぐ受け取られたっていうお話もあったので本当に個人としての人気みたいな", ["受け取ら|れた", "って|いう", "もう|すぐ"]),
+    ("そんなに簡単にいかない野党の言うこと聞かないといけないだからここの間にすごくね", ["聞か|ない", "ない|と"]),
+    ("少しずつは下がってきているとはいえやっぱり高支持率を維持しているというのが", ["とは|いえ", "と|いう"]),
+    ("だんだん夏あたりからあんまり見なくなったなっていう印象だったんですけども", ["見なく|なった", "って|いう"]),
+    ("非常に強気にこだわってきたというのは一種のこだわりみたいなものなんじゃないかと", ["なん|じゃない"]),
+    # janome の解析の誤り(未知語・「かそう」=火葬)で切れる所が無くなり、文字の途中で切っていた例
+    ("それは厳しいことも言わなきゃいけないみたいなことをはっきりおっしゃって", ["いけな|い", "なきゃ|いけ"]),
+    ("基盤があるわけじゃないですかそういうのなんでやらないのって思いますけどね", ["そう|いう"]),
+    ("じゃあ今週のニュース振り返っていけたらなと思うんですけど", ["いけ|たら", "て|いけ"]),
+])
+def test_no_break_inside_phrase(text, bad, settings):
+    cuts = _all_cuts(text, settings)
+    for b in bad:
+        a, z = b.split("|")
+        assert not any(c.split("|")[0].endswith(a) and c.split("|")[1].startswith(z) for c in cuts), (b, cuts)
+
+
+def test_block_cut_prefers_clause_boundary():
+    # テロップの区切りは「〜けど|」「〜ので|」を選び、「〜を|動詞」の間では替えない
+    blocks = split_sentence(make_chars(
+        "ただ一方でやはりその強気さがいろんなところにハレーションを生んだ党内もそうだし国会運営もそうだし", 0, 10),
+        LayoutSettings(20, 2, 40))
+    assert ["".join(b["lines"]) for b in blocks] == [
+        "ただ一方でやはりその強気さがいろんなところにハレーションを生んだ", "党内もそうだし国会運営もそうだし"]
+
+
 def test_clause_boundary_preferred_over_balance():
     # 「〜ので|そこは」:節の切れ目を優先し、「そこは」を行末に取り残さない
     (lines,) = _lines("見てから予約する人が多いのでそこはやっぱり力を入れたいところですよね")
@@ -310,3 +356,47 @@ def test_filler_marks_speaker_change():
     assert [text_of(s) for s in sents][0].endswith("ありますし。")
     blocks = [b["text"] for b in layout(sents, LayoutSettings(20, 1, 20))]
     assert blocks == ["やっぱりお客様のリアルな声が", "一番説得力ありますし", "でもそういうのお願いするのって", "失礼じゃないですかね"]
+
+
+@pytest.mark.parametrize("settings", [LayoutSettings(20, 2, 40), LayoutSettings(16, 2, 32)])
+def test_no_line_start_with_quote_to(settings):
+    """「〜か|とか」「〜のか|と」で、行頭が「と」にならない(1行に入る幅のとき)。"""
+    text = "いくらお金引っ張ってくるかとか道路を作るかみたいなそういうゲームになるのって"
+    cuts = _all_cuts(text, settings)
+    assert not any(c.split("|")[0].endswith("か") and c.split("|")[1].startswith("と") for c in cuts), cuts
+
+
+def _segs(parts):
+    """[(文字列, 前の区間との間の秒数)] から Whisper の区間を作る。"""
+    segs, t = [], 0.0
+    for text, gap in parts:
+        t += gap
+        segs.append({"chars": make_chars(text, t, t + len(text) * 0.12)})
+        t += len(text) * 0.12
+    return segs
+
+
+def test_pause_does_not_split_before_continuation():
+    from telopauto.sentences import build_sentences
+
+    sents = [text_of(s) for s in build_sentences(_segs([("区長にほぼほぼなる選挙", 0), ("っていう感じなんですよね", 1.2)]))]
+    assert sents == ["区長にほぼほぼなる選挙っていう感じなんですよね"]
+
+
+def test_short_fragment_joins_next_sentence():
+    from telopauto.sentences import build_sentences
+
+    sents = [text_of(s) for s in build_sentences(_segs([("今の", 0), ("地域ごとに根差してそれが", 1.3)]))]
+    assert sents == ["今の地域ごとに根差してそれが"]
+
+
+def test_complete_sentence_is_not_joined_with_new_speaker():
+    from telopauto.sentences import build_sentences
+
+    sents = [text_of(s) for s in build_sentences(_segs([("それちょっと面白いですね", 0), ("やった方がいいでしょ", 1.2)]))]
+    assert len(sents) == 2
+
+
+def test_whisper_spaces_are_removed_but_english_kept():
+    assert text_of(remove_fillers(make_chars("ちょっと 居心地が悪い", 0, 3), "中")) == "ちょっと居心地が悪い"
+    assert text_of(remove_fillers(make_chars("Telop Design Lab を使う", 0, 3), "中")) == "Telop Design Lab を使う"
