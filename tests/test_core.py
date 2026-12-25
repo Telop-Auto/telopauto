@@ -233,11 +233,21 @@ def test_fix_timing_and_srt():
 # ---------------- pipeline ----------------
 
 class FakeGemini:
-    def __init__(self):
+    def __init__(self, glossary=()):
         self.calls = 0
+        self.glossary_calls = 0
+        self.glossary = list(glossary)
         self.models = self
 
     def generate_content(self, model, contents, config=None):
+        if "対応表" in contents:
+            self.glossary_calls += 1
+            g = json.dumps(self.glossary, ensure_ascii=False)
+
+            class G:
+                text = g
+
+            return G()
         self.calls += 1
         data = json.loads(contents[contents.index("[{"): contents.index("}]") + 2])
         out = [{"id": d["id"], "text": d["text"].replace("厳選", "源泉")} for d in data]
@@ -400,3 +410,45 @@ def test_complete_sentence_is_not_joined_with_new_speaker():
 def test_whisper_spaces_are_removed_but_english_kept():
     assert text_of(remove_fillers(make_chars("ちょっと 居心地が悪い", 0, 3), "中")) == "ちょっと居心地が悪い"
     assert text_of(remove_fillers(make_chars("Telop Design Lab を使う", 0, 3), "中")) == "Telop Design Lab を使う"
+
+
+def test_demonstrative_fillers_only_when_pointing_at_nothing():
+    from telopauto.cleanup import remove_fillers_text as r
+
+    assert r("こう全然美味しくいただきました", "中") == "全然美味しくいただきました"
+    assert r("いや、その もちろん日本の政党です", "中") == "いや、もちろん日本の政党です"
+    assert r("そのグイグイ来てほしい", "中") == "グイグイ来てほしい"
+    assert r("そんなその造反した人たちに", "中") == "そんな造反した人たちに"
+    for keep in ["その人がいなくなっても", "そのくらいしないと", "こういうことやってます", "こうやって反対意見を言った",
+                 "その4人の方は", "あの店に行った", "その後首長になって", "そのまま帰った", "こうして見ると", "向こうの人は"]:
+        assert r(keep, "中") == keep
+    assert r("こう全然美味しく", "弱") == "こう全然美味しく"
+
+
+def test_glossary_is_applied_safely():
+    from telopauto.proofread import apply_glossary, usable_glossary
+
+    texts = ["大門幸江さんという方です", "大門幸恵さんは", "あさひさんが走った", "黒田朝日さん"]
+    entries = usable_glossary([
+        {"from": "大門幸江", "to": "大門幸恵"},
+        {"from": "あさひ", "to": "黒田朝日"},      # 名前を書き足すものは使わない
+        {"from": "存在しない", "to": "何か"},
+        {"from": "方です", "to": "日です"},          # 固有名詞でない言葉は使わない
+    ], texts)
+    assert [e["from"] for e in entries] == ["大門幸江"]
+    assert apply_glossary("大門幸江さんと大門幸恵さん", entries) == "大門幸恵さんと大門幸恵さん"
+    # 正しい書き方の中に誤った書き方が含まれていても二重に置き換えない
+    assert apply_glossary("船田元さん", [{"from": "船田", "to": "船田元"}]) == "船田元さん"
+
+
+def test_proofread_unifies_names_across_batches():
+    from telopauto import proofread
+    from telopauto.proofread import Proofreader
+
+    texts = [f"{i}番目の話で大門幸江さんが話した" for i in range(proofread.BATCH_SIZE + 5)] + ["大門幸恵さん"]
+    gemini = FakeGemini(glossary=[{"from": "大門幸江", "to": "大門幸恵", "reason": "同じ人"}])
+    logs = []
+    out = Proofreader(gemini, "m", [], {}, logs.append).run(texts)
+    assert all("大門幸江" not in t for t in out)
+    assert gemini.glossary_calls == 1 and gemini.calls == 2
+    assert any("大門幸江 → 大門幸恵" in l for l in logs)

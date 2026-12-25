@@ -44,6 +44,51 @@ def _remove_filler_tokens(text: str, level: str) -> str:
     return "".join(out)
 
 
+# 指示語のフィラー: 「その人」「こういう」のように意味のある使い方は残し、
+# 後ろに続く言葉から見て何も指していない「その」「あの」「こう」だけを消す
+DEMONSTRATIVE_FILLERS = {"その", "あの"}
+# 「そのくらい」「そのまま」などは指示語として残す
+DEMONSTRATIVE_KEEP_NEXT = {"くらい", "ぐらい", "ほど", "まま", "よう", "ため", "うち", "ころ", "頃"}
+# 「こう」の後ろがこれらの品詞なら何も指していない(「こう全然」「こうイケイケ」「こう、」)
+# 直前にも指示語があれば、後の「その」「あの」は言い直し
+DEMONSTRATIVE_BEFORE = {"その", "あの", "この", "そんな", "あんな", "こんな"}
+KOU_FILLER_NEXT = {"副詞", "名詞", "形状詞", "連体詞", "接続詞", "感動詞", "代名詞"}
+
+
+def _demonstrative_is_filler(prev, m, nxt) -> bool:
+    if m.surface in DEMONSTRATIVE_FILLERS and m.pos == "連体詞":
+        if nxt is None or nxt.pos == "補助記号":
+            return True
+        if nxt.surface in DEMONSTRATIVE_KEEP_NEXT:
+            return False
+        if nxt.pos == "名詞":
+            if nxt.pos1 == "固有名詞" and nxt.pos2 == "人名":
+                return True   # 「その吉住さんが」
+            return prev is not None and prev.surface in DEMONSTRATIVE_BEFORE   # 「そんなその造反した人」
+        return nxt.pos not in ("接頭辞", "代名詞")
+    if m.surface == "こう" and m.pos == "副詞":
+        return nxt is None or nxt.pos == "補助記号" or nxt.pos in KOU_FILLER_NEXT
+    return False
+
+
+def _remove_demonstrative_fillers(text: str) -> str:
+    from .bunsetsu import analyze
+
+    ms = analyze(text)
+    content = [i for i, m in enumerate(ms) if m.pos != "空白"]
+    drop = set()
+    for k, i in enumerate(content):
+        nxt = ms[content[k + 1]] if k + 1 < len(content) else None
+        prev = ms[content[k - 1]] if k > 0 and content[k - 1] not in drop else None
+        if _demonstrative_is_filler(prev, ms[i], nxt):
+            drop.add(i)
+            if nxt is not None and nxt.surface == "、":
+                drop.add(content[k + 1])
+    if not drop:
+        return text
+    return "".join(m.surface for i, m in enumerate(ms) if i not in drop)
+
+
 def remove_fillers_text(text: str, level: str = "中", custom: Iterable[str] = ()) -> str:
     words = list(FILLERS.get(level, FILLERS["中"])) + [w for w in custom if w]
     for w in sorted(set(words), key=len, reverse=True):
@@ -54,6 +99,8 @@ def remove_fillers_text(text: str, level: str = "中", custom: Iterable[str] = (
     text = re.sub(r"^[あえ][、。]\s*", "", text)
     # 読点の付いていないフィラー(「あの例えば」の「あの」など)
     text = _remove_filler_tokens(text, level)
+    if level in ("中", "強"):
+        text = _remove_demonstrative_fillers(text)
     text = text.lstrip()
     # フィラー削除で残った文頭の読点
     text = re.sub(r"^[、\s]+", "", text)
