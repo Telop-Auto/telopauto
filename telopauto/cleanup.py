@@ -59,6 +59,8 @@ def remove_fillers_text(text: str, level: str = "中", custom: Iterable[str] = (
     text = re.sub(r"^[、\s]+", "", text)
     text = re.sub(r"、{2,}", "、", text)
     text = re.sub(r"\s+", " ", text)
+    # Whisper が日本語の途中に入れる空白(間の目印)は字幕に出さない(英単語の間の空白は残す)
+    text = re.sub(r"(?<=[^\x00-\x7F]) (?=[^\x00-\x7F])", "", text)
     return text
 
 

@@ -364,3 +364,39 @@ def test_no_line_start_with_quote_to(settings):
     text = "いくらお金引っ張ってくるかとか道路を作るかみたいなそういうゲームになるのって"
     cuts = _all_cuts(text, settings)
     assert not any(c.split("|")[0].endswith("か") and c.split("|")[1].startswith("と") for c in cuts), cuts
+
+
+def _segs(parts):
+    """[(文字列, 前の区間との間の秒数)] から Whisper の区間を作る。"""
+    segs, t = [], 0.0
+    for text, gap in parts:
+        t += gap
+        segs.append({"chars": make_chars(text, t, t + len(text) * 0.12)})
+        t += len(text) * 0.12
+    return segs
+
+
+def test_pause_does_not_split_before_continuation():
+    from telopauto.sentences import build_sentences
+
+    sents = [text_of(s) for s in build_sentences(_segs([("区長にほぼほぼなる選挙", 0), ("っていう感じなんですよね", 1.2)]))]
+    assert sents == ["区長にほぼほぼなる選挙っていう感じなんですよね"]
+
+
+def test_short_fragment_joins_next_sentence():
+    from telopauto.sentences import build_sentences
+
+    sents = [text_of(s) for s in build_sentences(_segs([("今の", 0), ("地域ごとに根差してそれが", 1.3)]))]
+    assert sents == ["今の地域ごとに根差してそれが"]
+
+
+def test_complete_sentence_is_not_joined_with_new_speaker():
+    from telopauto.sentences import build_sentences
+
+    sents = [text_of(s) for s in build_sentences(_segs([("それちょっと面白いですね", 0), ("やった方がいいでしょ", 1.2)]))]
+    assert len(sents) == 2
+
+
+def test_whisper_spaces_are_removed_but_english_kept():
+    assert text_of(remove_fillers(make_chars("ちょっと 居心地が悪い", 0, 3), "中")) == "ちょっと居心地が悪い"
+    assert text_of(remove_fillers(make_chars("Telop Design Lab を使う", 0, 3), "中")) == "Telop Design Lab を使う"
