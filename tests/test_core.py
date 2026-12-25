@@ -452,3 +452,51 @@ def test_proofread_unifies_names_across_batches():
     assert all("大門幸江" not in t for t in out)
     assert gemini.glossary_calls == 1 and gemini.calls == 2
     assert any("大門幸江 → 大門幸恵" in l for l in logs)
+
+
+MINUTE_429 = ("429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota. Please retry in 41.5s.', "
+              "'details': [{'violations': [{'quotaId': 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier'}]}, "
+              "{'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '41s'}]}}")
+DAY_429 = MINUTE_429.replace("PerMinute", "PerDay")
+
+
+def test_quota_retry_delay():
+    from telopauto.proofread import quota_retry_delay
+
+    assert quota_retry_delay(MINUTE_429) == 43
+    assert quota_retry_delay(DAY_429) is None
+    assert quota_retry_delay("429 RESOURCE_EXHAUSTED") is None
+
+
+class LimitedGemini(FakeGemini):
+    """最初の proofread 呼び出しの前に、1分あたりの上限エラーを n 回返す。"""
+
+    def __init__(self, errors, **kw):
+        super().__init__(**kw)
+        self.errors = list(errors)
+
+    def generate_content(self, model, contents, config=None):
+        if self.errors and "対応表" not in contents:
+            raise RuntimeError(self.errors.pop(0))
+        return super().generate_content(model, contents, config)
+
+
+def test_proofread_waits_out_per_minute_limit():
+    from telopauto.proofread import Proofreader
+
+    gemini = LimitedGemini([MINUTE_429, MINUTE_429])
+    pr = Proofreader(gemini, "m", [], {}, lambda m: None)
+    slept = []
+    pr.sleep = slept.append
+    out = pr.run(["厳選かけ流し"] * 3)
+    assert out == ["源泉かけ流し"] * 3 and slept.count(43) == 2
+
+
+def test_proofread_stops_on_daily_limit_but_unifies_names():
+    from telopauto.proofread import Proofreader
+
+    gemini = LimitedGemini([DAY_429], glossary=[{"from": "大門幸江", "to": "大門幸恵"}])
+    pr = Proofreader(gemini, "m", [], {}, lambda m: None)
+    pr.sleep = lambda s: None
+    out = pr.run(["大門幸江さんです"])
+    assert out == [None] and pr.glossary

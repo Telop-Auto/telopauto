@@ -31,6 +31,25 @@ class QuotaExceeded(Exception):
     pass
 
 
+# 1分あたりの上限に当たったときに待つ回数と、1回に待つ長さの上限(秒)
+QUOTA_MAX_WAITS = 6
+QUOTA_MAX_DELAY = 120
+
+
+def quota_retry_delay(msg: str) -> Optional[int]:
+    """上限エラーの文面から、待てば再開できる秒数を読む。1日の上限など、待っても再開できないときは None。"""
+    if re.search(r"PerDay|per day|daily", msg, re.IGNORECASE):
+        return None
+    m = re.search(r"retry(?:Delay|_delay)?['\"]?\s*[:=]?\s*['\"]?(\d+(?:\.\d+)?)\s*s", msg, re.IGNORECASE) or \
+        re.search(r"retry in (\d+(?:\.\d+)?)\s*s", msg, re.IGNORECASE)
+    if m:
+        delay = int(float(m.group(1))) + 2
+        return delay if delay <= QUOTA_MAX_DELAY else None
+    if re.search(r"PerMinute|per minute", msg, re.IGNORECASE):
+        return 60
+    return None
+
+
 # 用語集を作るときに一度に送る文字数の上限(53分の対談で約1.6万字)
 GLOSSARY_MAX_CHARS = 60000
 
@@ -193,13 +212,17 @@ class Proofreader:
         self.cache = cache
         self.log = log
         self.glossary: List[dict] = []
+        self.sleep = time.sleep
 
     def _call(self, prompt: str) -> str:
         from google.genai import types
 
         config = types.GenerateContentConfig(response_mime_type="application/json")
         wait = 10
-        for attempt in range(1, 6):
+        quota_waits = 0
+        attempt = 0
+        while True:
+            attempt += 1
             try:
                 resp = self.client.models.generate_content(
                     model=self.model, contents=prompt, config=config
@@ -211,14 +234,22 @@ class Proofreader:
             except Exception as e:
                 msg = str(e)
                 if "429" in msg or "RESOURCE_EXHAUSTED" in msg or "quota" in msg.lower():
-                    raise QuotaExceeded(msg) from e
+                    # 1分あたりの上限なら、Gemini が示す時間だけ待てばまた使える。1日の上限なら待っても無駄
+                    delay = quota_retry_delay(msg)
+                    if delay is None or quota_waits >= QUOTA_MAX_WAITS:
+                        raise QuotaExceeded(msg) from e
+                    quota_waits += 1
+                    self.log(f"  Gemini の1分あたりの利用上限に達しました。{delay}秒待って続けます({quota_waits}/{QUOTA_MAX_WAITS})")
+                    self.sleep(delay)
+                    attempt -= 1
+                    continue
                 retryable = any(
                     k in msg for k in ("500", "502", "503", "504", "UNAVAILABLE", "timeout", "Timeout", "空")
                 )
                 if not retryable or attempt == 5:
                     raise
                 self.log(f"  Geminiが混み合っています。{wait}秒後に再試行します({attempt}/5)")
-                time.sleep(wait)
+                self.sleep(wait)
                 wait = min(wait * 2, 120)
         raise RuntimeError("unreachable")
 
@@ -272,7 +303,7 @@ class Proofreader:
             if on_batch_done:
                 on_batch_done()
             if b < len(batches):
-                time.sleep(2)
+                self.sleep(2)
 
         if rejected:
             self.log(f"  元の文から変わりすぎた校正 {rejected}件 は採用せず、元の文を残しました。")
