@@ -18,7 +18,7 @@ from typing import Callable, Dict, List, Optional, Sequence
 
 Log = Callable[[str], None]
 
-PROMPT_VERSION = "1.6-1"
+PROMPT_VERSION = "1.7"
 DEFAULT_MODEL = "gemini-3.5-flash"
 BATCH_SIZE = 60
 
@@ -29,6 +29,95 @@ LENGTH_RATIO = (0.75, 1.3)
 
 class QuotaExceeded(Exception):
     pass
+
+
+# 用語集を作るときに一度に送る文字数の上限(53分の対談で約1.6万字)
+GLOSSARY_MAX_CHARS = 60000
+
+
+def build_glossary_prompt(texts: Sequence[str], assist_words: Sequence[str]) -> str:
+    words = "\n".join(f"・{w}" for w in assist_words) or "(なし)"
+    body = "\n".join(texts)
+    return f"""あなたは日本語字幕の校正者です。
+次は1本の番組を音声認識で文字にしたものです。全体を読んで、人名・団体名・地名・番組名などの固有名詞の書き方をそろえるための対応表を作ってください。
+
+【対象にするもの】
+・同じ人や物を指しているのに、書き方が文によって違っているもの(例: 同じ人の名前の漢字が違う、ひらがなと漢字が混ざっている)
+・音声認識の誤変換で、明らかに別の字になっている固有名詞
+・下の単語リストにある語の誤変換
+
+【対象にしないもの】
+・固有名詞でない言葉
+・どちらが正しいか文脈から判断できないもの
+・すでに全部同じ書き方でそろっているもの
+
+【単語リスト】
+{words}
+
+【文字起こし】
+{body}
+
+【出力】
+JSON 配列だけを出力してください。各要素は {{"from": "文字起こしの中にそのまま出てくる誤った書き方", "to": "正しい書き方", "reason": "短い理由"}} です。
+from は文字起こしの中の文字列と1字も違わないようにし、to は from と置き換えてそのまま文として読める形にしてください(名字だけの from に名前を足さない)。
+該当が無ければ [] を出力してください。"""
+
+
+def parse_glossary(text: str) -> List[dict]:
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+    out = []
+    for item in json.loads(text):
+        try:
+            src, dst = str(item["from"]).strip(), str(item["to"]).strip()
+        except (KeyError, TypeError):
+            continue
+        out.append({"from": src, "to": dst, "reason": str(item.get("reason", ""))})
+    return out
+
+
+def usable_glossary(entries: Sequence[dict], texts: Sequence[str]) -> List[dict]:
+    """置き換えても安全な対応だけを残す。"""
+    joined = "\n".join(texts)
+    out, seen = [], set()
+    for e in entries:
+        src, dst = e["from"], e["to"]
+        if not src or not dst or src == dst or src in seen:
+            continue
+        if src not in joined:
+            continue   # 文字起こしに無い書き方
+        if len(src) < 2 or (len(src) <= 2 and re.fullmatch(r"[ぁ-ゖー]+", src)):
+            continue   # 短いひらがなは普通の言葉に当たってしまう
+        if not (0.5 <= len(dst) / len(src) <= 2.0) or _adds_words(src, dst):
+            continue   # 名前に名字を足す、などの書き足し
+        seen.add(src)
+        out.append(e)
+    return out
+
+
+def _reading(text: str) -> str:
+    from .bunsetsu import _tokenizer
+
+    tk, mode = _tokenizer()
+    return "".join(m.reading_form() for m in tk.tokenize(text, mode))
+
+
+def _adds_words(src: str, dst: str) -> bool:
+    """「あさひ」→「黒田朝日」のように、読みをそのまま含んだうえで言葉を書き足しているか。"""
+    if dst.startswith(src) or dst.endswith(src):
+        return len(dst) > len(src)
+    a, b = _reading(src), _reading(dst)
+    return len(b) >= len(a) + 2 and (b.startswith(a) or b.endswith(a))
+
+
+def apply_glossary(text: str, entries: Sequence[dict]) -> str:
+    """from を to に置き換える。すでに正しく書かれている to の中は置き換えない。"""
+    if not entries:
+        return text
+    keep = sorted({e["to"] for e in entries}, key=len, reverse=True)
+    srcs = sorted((e["from"] for e in entries), key=len, reverse=True)
+    table = {e["from"]: e["to"] for e in entries}
+    pattern = re.compile("|".join(re.escape(w) for w in keep + srcs))
+    return pattern.sub(lambda m: table.get(m.group(0), m.group(0)) if m.group(0) not in keep else m.group(0), text)
 
 
 def build_prompt(items: List[dict], assist_words: Sequence[str]) -> str:
@@ -95,6 +184,7 @@ class Proofreader:
         self.assist_words = list(assist_words)
         self.cache = cache
         self.log = log
+        self.glossary: List[dict] = []
 
     def _call(self, prompt: str) -> str:
         from google.genai import types
@@ -127,9 +217,15 @@ class Proofreader:
     def run(self, texts: List[str], on_batch_done: Optional[Callable[[], None]] = None) -> List[Optional[str]]:
         """各文の校正結果を返す。校正できなかった文は None。"""
         results: List[Optional[str]] = [None] * len(texts)
+        try:
+            self.glossary = self.make_glossary(texts)
+        except QuotaExceeded:
+            self.log("⚠️ Gemini APIの利用上限に達しました。校正せずに続行します。")
+            return results
+        words = self.batch_words()
         pending = []
         for i, t in enumerate(texts):
-            hit = self.cache.get(_cache_key(self.model, self.assist_words, t))
+            hit = self.cache.get(_cache_key(self.model, words, t))
             if hit is not None:
                 results[i] = hit
             else:
@@ -138,14 +234,14 @@ class Proofreader:
         if len(pending) < len(texts):
             self.log(f"  保存済みの校正結果を {len(texts) - len(pending)}文 再利用しました。")
         if not pending:
-            return results
+            return [apply_glossary(r, self.glossary) if r is not None else None for r in results]
 
         batches = [pending[k : k + BATCH_SIZE] for k in range(0, len(pending), BATCH_SIZE)]
         rejected = 0
         for b, idxs in enumerate(batches, start=1):
             self.log(f"  Gemini校正 {b}/{len(batches)}...")
             items = [{"id": n, "text": texts[i]} for n, i in enumerate(idxs, start=1)]
-            prompt = build_prompt(items, self.assist_words)
+            prompt = build_prompt(items, words)
             try:
                 parsed = _parse(self._call(prompt))
             except QuotaExceeded:
@@ -164,7 +260,7 @@ class Proofreader:
                     rejected += 1
                     corrected = texts[i]
                 results[i] = corrected
-                self.cache[_cache_key(self.model, self.assist_words, texts[i])] = corrected
+                self.cache[_cache_key(self.model, words, texts[i])] = corrected
             if on_batch_done:
                 on_batch_done()
             if b < len(batches):
@@ -172,4 +268,42 @@ class Proofreader:
 
         if rejected:
             self.log(f"  元の文から変わりすぎた校正 {rejected}件 は採用せず、元の文を残しました。")
-        return results
+        return [apply_glossary(r, self.glossary) if r is not None else None for r in results]
+
+    def batch_words(self) -> List[str]:
+        """文ごとの校正に渡す単語リスト(ユーザーの単語 + 用語集の正しい書き方)。"""
+        words = list(self.assist_words)
+        for e in self.glossary:
+            if e["to"] not in words:
+                words.append(e["to"])
+        return words
+
+    def make_glossary(self, texts: List[str]) -> List[dict]:
+        """番組全体を一度に読ませ、固有名詞の書き方の対応表を作る(番組内で表記をそろえるため)。"""
+        if not texts:
+            return []
+        key = "glossary:" + _cache_key(self.model, self.assist_words, "\n".join(texts))
+        entries = self.cache.get(key)
+        if entries is None:
+            body, size = [], 0
+            for t in texts:
+                size += len(t) + 1
+                if size > GLOSSARY_MAX_CHARS:
+                    break
+                body.append(t)
+            self.log("  Gemini で人名・固有名詞の書き方を確認しています...")
+            try:
+                entries = parse_glossary(self._call(build_glossary_prompt(body, self.assist_words)))
+            except QuotaExceeded:
+                raise
+            except Exception as e:
+                self.log(f"  ⚠️ 人名・固有名詞の確認はできませんでした({type(e).__name__})。文ごとの校正は続けます。")
+                return []
+            self.cache[key] = entries
+        entries = usable_glossary(entries, texts)
+        if entries:
+            self.log("  人名・固有名詞の書き方を番組全体でそろえます(違っていたら単語リストに正しい書き方を入れてください):")
+            for e in entries:
+                n = sum(t.count(e["from"]) for t in texts)
+                self.log(f"   ・{e['from']} → {e['to']}({n}か所)")
+        return entries
