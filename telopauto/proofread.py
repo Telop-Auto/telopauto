@@ -20,7 +20,11 @@ Log = Callable[[str], None]
 
 PROMPT_VERSION = "1.7"
 DEFAULT_MODEL = "gemini-3.5-flash"
-BATCH_SIZE = 60
+BATCH_SIZE = 120
+# 返事が壊れていたまとまりは半分に分けて送り直す。これより少なくなったら諦める
+MIN_SPLIT = 15
+# 返事に入っていない文がこの割合を超えたら、壊れた返事とみなす
+MAX_MISSING_RATIO = 0.2
 
 # 元の文との類似度がこれ未満、または長さがこの範囲外なら採用しない
 MIN_SIMILARITY = 0.6
@@ -275,20 +279,33 @@ class Proofreader:
         if not pending:
             return [apply_glossary(r, self.glossary) if r is not None else None for r in results]
 
-        batches = [pending[k : k + BATCH_SIZE] for k in range(0, len(pending), BATCH_SIZE)]
+        queue = [pending[k : k + BATCH_SIZE] for k in range(0, len(pending), BATCH_SIZE)]
+        total = len(queue)
         rejected = 0
-        for b, idxs in enumerate(batches, start=1):
-            self.log(f"  Gemini校正 {b}/{len(batches)}...")
+        sent = 0
+        while queue:
+            idxs = queue.pop(0)
+            sent += 1
+            self.log(f"  Gemini校正 {sent}/{total}...")
             items = [{"id": n, "text": texts[i]} for n, i in enumerate(idxs, start=1)]
             prompt = build_prompt(items, words)
             try:
                 parsed = _parse(self._call(prompt))
+                missing = sum(1 for n in range(1, len(idxs) + 1) if n not in parsed)
+                if missing > len(idxs) * MAX_MISSING_RATIO:
+                    raise ValueError(f"{missing}文の返事がありませんでした")
             except QuotaExceeded:
                 self.log("⚠️ Gemini APIの利用上限に達しました。残りの文は校正せずに続行します。")
                 self.log("   時間をおいて「SRT作成」を押し直すと、校正済みの文はそのままで残りだけ校正します。")
                 break
             except Exception as e:
-                self.log(f"⚠️ このまとまりは校正できませんでした({type(e).__name__})。元の文のまま続行します。")
+                if len(idxs) >= MIN_SPLIT * 2:
+                    half = len(idxs) // 2
+                    queue[:0] = [idxs[:half], idxs[half:]]
+                    total += 1
+                    self.log(f"  返事が読み取れなかったので、{len(idxs)}文を半分に分けて送り直します({type(e).__name__})")
+                else:
+                    self.log(f"⚠️ このまとまりは校正できませんでした({type(e).__name__})。元の文のまま続行します。")
                 continue
 
             for n, i in enumerate(idxs, start=1):
@@ -302,7 +319,7 @@ class Proofreader:
                 self.cache[_cache_key(self.model, words, texts[i])] = corrected
             if on_batch_done:
                 on_batch_done()
-            if b < len(batches):
+            if queue:
                 self.sleep(2)
 
         if rejected:
