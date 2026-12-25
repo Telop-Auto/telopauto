@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Sequence
+from typing import Optional, List, Sequence
 
 from .chars import Char, strip_edges, text_of
 from .linebreak import INF, NO_LINE_END, NO_LINE_START, display_len, display_text
@@ -25,6 +25,8 @@ GAP_BONUS_PER_SEC = 4.0
 GAP_BONUS_MAX_SEC = 1.0
 # 文節でどうしても収まらないとき(1行より長い語など)に、文字の間で切るコスト
 CHAR_CUT = 20.0
+# janome では語の途中になる Sudachi の文節の切れ目を、2段目で使うときの切れにくさ(下限)
+JANOME_DISAGREE = 6.0
 
 
 @dataclass
@@ -52,8 +54,14 @@ def _janome_boundaries(text: str) -> set:
     return {t.start for t in tokenize(text)} | {len(text)}
 
 
-def cut_strengths(text: str, max_chars: int, protected_words: Sequence[str] = ()) -> dict:
-    """切ってよい位置 → 切れにくさ。ここに無い位置では切らない。"""
+def cut_strengths(
+    text: str, max_chars: int, protected_words: Sequence[str] = (), janome_disagree: Optional[float] = None
+) -> dict:
+    """切ってよい位置 → 切れにくさ。ここに無い位置では切らない。
+
+    janome_disagree: None なら janome で語の途中になる位置は使わない。
+    数値なら、その位置もこの切れにくさ(以上)で使う(どこでも収まらないときの2段目)。
+    """
     from .bunsetsu import bunsetsu, inner_costs, soft_fixed_floor, strength
 
     bs = bunsetsu(text, protected_words)
@@ -72,7 +80,10 @@ def cut_strengths(text: str, max_chars: int, protected_words: Sequence[str] = ()
     jb = _janome_boundaries(text)
     for pos in list(out):
         if pos not in jb and text[pos - 1] not in "、。 　" and text[pos] not in "、。 　":
-            del out[pos]
+            if janome_disagree is None:
+                del out[pos]
+            else:
+                out[pos] = max(out[pos], janome_disagree)
     # 行頭・行末の禁則
     for pos in list(out):
         if not 0 < pos < len(text) or text[pos] in NO_LINE_START or text[pos - 1] in NO_LINE_END:
@@ -96,6 +107,11 @@ def split_sentence(
     mc = settings.max_chars_per_line
     s = cut_strengths(text, mc, protected_words)
     result = _partition(chars, text, s, settings)
+    if result is None:
+        # janome の解析の誤り(「かそう」を火葬、「なきゃいけないみたいな」を未知語など)で
+        # 切れる所が足りないときは、Sudachi の文節の切れ目を janome に関係なく使う
+        s = cut_strengths(text, mc, protected_words, janome_disagree=JANOME_DISAGREE)
+        result = _partition(chars, text, s, settings)
     if result is None:
         # 文節では収まらない(1行より長い語など): 文字の間も高いコストで許す
         for p in range(1, len(text)):
