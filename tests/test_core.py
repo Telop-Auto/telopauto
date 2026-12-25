@@ -433,6 +433,7 @@ def test_glossary_is_applied_safely():
         {"from": "大門幸江", "to": "大門幸恵"},
         {"from": "あさひ", "to": "黒田朝日"},      # 名前を書き足すものは使わない
         {"from": "存在しない", "to": "何か"},
+        {"from": "方です", "to": "日です"},          # 固有名詞でない言葉は使わない
     ], texts)
     assert [e["from"] for e in entries] == ["大門幸江"]
     assert apply_glossary("大門幸江さんと大門幸恵さん", entries) == "大門幸恵さんと大門幸恵さん"

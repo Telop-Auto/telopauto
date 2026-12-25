@@ -89,9 +89,17 @@ def usable_glossary(entries: Sequence[dict], texts: Sequence[str]) -> List[dict]
             continue   # 短いひらがなは普通の言葉に当たってしまう
         if not (0.5 <= len(dst) / len(src) <= 2.0) or _adds_words(src, dst):
             continue   # 名前に名字を足す、などの書き足し
+        if not _has_proper_noun(src):
+            continue   # 「部屋」「講師」のような普通の言葉を番組全体で置き換えてしまわないように
         seen.add(src)
         out.append(e)
     return out
+
+
+def _has_proper_noun(text: str) -> bool:
+    from .bunsetsu import analyze
+
+    return any(m.pos == "名詞" and m.pos1 == "固有名詞" for m in analyze(text))
 
 
 def _reading(text: str) -> str:
