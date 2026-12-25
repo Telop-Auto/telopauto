@@ -262,7 +262,12 @@ class Pipeline:
             corrected = pr.run(texts, on_batch_done=save_cache)
             save_cache()
             out, changed = [], 0
+            from .proofread import apply_glossary
+
             for sent, new in zip(sentences, corrected):
+                if new is None and pr.glossary:
+                    # 校正できなかった文も、人名・固有名詞の書き方だけはそろえる(次回の校正の対象には残す)
+                    new = apply_glossary(text_of(sent), pr.glossary)
                 if new is not None and new != text_of(sent):
                     changed += 1
                     sent = strip_edges(retime(sent, new))
