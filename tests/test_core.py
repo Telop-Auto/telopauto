@@ -138,7 +138,6 @@ def _all_cuts(text, settings):
     ("それは厳しいことも言わなきゃいけないみたいなことをはっきりおっしゃって", ["いけな|い", "なきゃ|いけ"]),
     ("基盤があるわけじゃないですかそういうのなんでやらないのって思いますけどね", ["そう|いう"]),
     ("じゃあ今週のニュース振り返っていけたらなと思うんですけど", ["いけ|たら", "て|いけ"]),
-    ("いくらお金引っ張ってくるかとか道路を作るかみたいなそういうゲームになるのって", ["か|とか"]),
 ])
 def test_no_break_inside_phrase(text, bad, settings):
     cuts = _all_cuts(text, settings)
@@ -357,3 +356,11 @@ def test_filler_marks_speaker_change():
     assert [text_of(s) for s in sents][0].endswith("ありますし。")
     blocks = [b["text"] for b in layout(sents, LayoutSettings(20, 1, 20))]
     assert blocks == ["やっぱりお客様のリアルな声が", "一番説得力ありますし", "でもそういうのお願いするのって", "失礼じゃないですかね"]
+
+
+@pytest.mark.parametrize("settings", [LayoutSettings(20, 2, 40), LayoutSettings(16, 2, 32)])
+def test_no_line_start_with_quote_to(settings):
+    """「〜か|とか」「〜のか|と」で、行頭が「と」にならない(1行に入る幅のとき)。"""
+    text = "いくらお金引っ張ってくるかとか道路を作るかみたいなそういうゲームになるのって"
+    cuts = _all_cuts(text, settings)
+    assert not any(c.split("|")[0].endswith("か") and c.split("|")[1].startswith("と") for c in cuts), cuts
