@@ -239,8 +239,8 @@ def strength(a: Bunsetsu, b: Bunsetsu) -> float:
         return 1.0
     if head.pos in ("接続詞", "感動詞") or head.pos1 == "フィラー":
         return 1.0
-    if head.surface in ("と", "って") and last.surface == "か":
-        return 3.0   # 〜じゃないか|ということの
+    if head.surface in ("と", "って", "とか") and last.surface == "か":
+        return 6.0   # 〜じゃないか|ということの（行頭が「と」になるので、なるべく「と」の後ろで切る）
     if last.pos == "接続詞":
         return 3.0   # 接続詞は後ろにつける（〜思います|じゃあまず）
     adv_noun = head.pos == "名詞" and head.pos2 == "副詞可能" and head.base not in FORMAL_NOUNS
