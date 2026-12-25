@@ -94,6 +94,19 @@ def _detail_summary(s: Settings, is_default: bool) -> str:
     )
 
 
+def _release_gpu() -> None:
+    import gc
+
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def run(settings: Settings, audio_path: str, start_over: bool = False, detail_is_default: bool = False) -> None:
     from .pipeline import Pipeline
 
@@ -121,14 +134,20 @@ def run(settings: Settings, audio_path: str, start_over: bool = False, detail_is
 
     print()
     print("=== SRT作成 ===")
+    failed = False
     try:
         result = Pipeline(audio_path).run(s, api_key=api_key, force=start_over)
     except Exception as e:
+        failed = True
         print()
         print(f"❌ エラーで止まりました:{type(e).__name__}: {e}")
         print("「前回のファイルで作り直す」を選んで ▶ を押すと、完了した工程は飛ばして続きから再開します。")
         print("繰り返し失敗する場合は、以下の内容を X の DM でお知らせください。")
         traceback.print_exc()
+    if failed:
+        # 例外が掴んでいたモデルを解放し、次の ▶ で GPU のメモリが足りなくならないようにする
+        # (except の中では例外がまだ生きているので、抜けてから行う)
+        _release_gpu()
         return
 
     print()

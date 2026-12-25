@@ -179,6 +179,7 @@ def _transcribe_transformers(audio, model_size, device, log: Log) -> List[dict]:
 
 
 def transcribe(audio: np.ndarray, model_size: str, device: str, log: Log = print) -> List[dict]:
+    _free_gpu()  # 前回エラーで止まったときの残りを解放してから読み込む
     try:
         segments = _transcribe_faster_whisper(audio, model_size, device, log)
         log(f"文字起こし完了(faster-whisper):{len(segments)}区間")
