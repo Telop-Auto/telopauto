@@ -563,3 +563,16 @@ def test_fast_telops_are_merged_with_neighbor():
     assert len(merge_fast_blocks(blocks, s)) == 3
     # 1行の設定では、別の文どうしはまとめない
     assert len(merge_fast_blocks(blocks[:1] + [dict(blocks[1], start=0.62)], LayoutSettings(20, 1, 20))) == 2
+
+
+def test_names_with_same_reading_are_unified():
+    from telopauto.names import unify_names
+
+    texts = ["続いて大門幸恵さんという方ですね", "そして黒田朝日さん無所属なんですけども", "山形健一さんという方で",
+             "じゃあ大門幸江さんね", "黒田あさひさん暮らせる新宿", "山形圭一さん日本のために", "吉住健一さんが出ています"]
+    out, changes, review = unify_names(texts)
+    assert out[3] == "じゃあ大門幸恵さんね" and out[4] == "黒田朝日さん暮らせる新宿"
+    assert out[5] == texts[5]                      # 読みが違うのでそろえない
+    assert ("大門幸江", "大門幸恵") in changes
+    assert review == [["山形健一", "山形圭一"]]
+    assert unify_names(["こんにちは"]) == (["こんにちは"], [], [])

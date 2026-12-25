@@ -20,7 +20,7 @@ Log = Callable[[str], None]
 
 PROMPT_VERSION = "1.7"
 DEFAULT_MODEL = "gemini-3.5-flash"
-BATCH_SIZE = 120
+BATCH_SIZE = 60
 # 返事が壊れていたまとまりは半分に分けて送り直す。これより少なくなったら諦める
 MIN_SPLIT = 15
 # 返事に入っていない文がこの割合を超えたら、壊れた返事とみなす

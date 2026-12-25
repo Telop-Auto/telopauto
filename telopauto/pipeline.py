@@ -37,6 +37,9 @@ Log = Callable[[str], None]
 # 文字タイムコード処理を直したら上げる(保存済みの結果を使わずにやり直させる)
 ALIGN_VERSION = 2
 
+# 人名をそろえる処理を変えたら上げる(Gemini の校正結果は保存済みのものを使い回す)
+NAMES_VERSION = 1
+
 STAGES = ["transcribe", "align", "cleanup", "proofread", "layout"]
 STAGE_LABELS = {
     "transcribe": "文字起こし",
@@ -228,7 +231,7 @@ class Pipeline:
 
         # 4. Gemini 校正
         assist = parse_word_list(s.gemini_assist_words)
-        fp4 = _fp("proofread", fp3, s.use_gemini, s.gemini_model, assist)
+        fp4 = _fp("proofread", fp3, s.use_gemini, s.gemini_model, assist, NAMES_VERSION)
 
         def do_proofread():
             if not s.use_gemini:
@@ -278,7 +281,22 @@ class Pipeline:
                 log("  ※校正できなかった文があります。次回「SRT作成」を押すと、その文だけ再度校正します。")
             return out, done
 
-        proofread = step("proofread", fp4, do_proofread)
+        def do_proofread_and_names():
+            out, done = do_proofread()
+            from .names import unify_names
+
+            texts = [text_of(x) for x in out]
+            unified, changes, review = unify_names(texts)
+            if changes:
+                log("  人名の書き方をそろえました(名字と名前の読みが同じもの):")
+                for src, dst in changes:
+                    log(f"   ・{src} → {dst}")
+                out = [strip_edges(retime(x, u)) if u != t else x for x, t, u in zip(out, texts, unified)]
+            for names in review:
+                log(f"  ⚠️ 要確認:同じ名字で名前の違う人がいます({' / '.join(names)})。同じ人なら、ユーザー辞書で書き方をそろえてください")
+            return out, done
+
+        proofread = step("proofread", fp4, do_proofread_and_names)
 
         # 5. 分割・改行
         protected = list(dictionary.values()) + assist
