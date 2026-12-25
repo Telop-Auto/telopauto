@@ -500,3 +500,66 @@ def test_proofread_stops_on_daily_limit_but_unifies_names():
     pr.sleep = lambda s: None
     out = pr.run(["大門幸江さんです"])
     assert out == [None] and pr.glossary
+
+
+def test_version_update_does_not_resend_to_gemini(tmp_path, monkeypatch):
+    """版が上がって整形をやり直しても、文が同じなら Gemini には送り直さない(無料枠の節約)。"""
+    import telopauto.pipeline as pl
+
+    audio = tmp_path / "talk.wav"
+    audio.write_bytes(b"fake audio")
+    pipe = Pipeline(str(audio), work_root=str(tmp_path / "work"), log=lambda m: None)
+    gemini = FakeGemini()
+    kw = dict(transcriber=_fake_transcriber([]), aligner=_fake_aligner([]), gemini_client=gemini,
+              output_dir=str(tmp_path))
+    s = Settings(user_dictionary="")
+    r1 = pipe.run(s, **kw)
+    assert gemini.calls == 1 and gemini.glossary_calls == 1
+
+    monkeypatch.setattr(pl, "__version__", "99.0.0")
+    r2 = pipe.run(s, **kw)
+    assert "cleanup" in r2.reran and "proofread" in r2.reran
+    assert gemini.calls == 1 and gemini.glossary_calls == 1
+    assert r2.srt_text == r1.srt_text
+
+
+def test_broken_reply_is_split_and_resent():
+    from telopauto import proofread
+    from telopauto.proofread import Proofreader
+
+    class Flaky(FakeGemini):
+        def generate_content(self, model, contents, config=None):
+            if "対応表" not in contents and contents.count('"id"') > proofread.BATCH_SIZE // 2 + 1:   # 指示文の例にも1つある
+                self.calls += 1
+
+                class Bad:
+                    text = "[{\"id\": 1, \"text\": \"途中で切れた"
+
+                return Bad()
+            return super().generate_content(model, contents, config)
+
+    gemini = Flaky()
+    pr = Proofreader(gemini, "m", [], {}, lambda m: None)
+    pr.sleep = lambda s: None
+    out = pr.run(["厳選かけ流し"] * proofread.BATCH_SIZE)
+    assert out == ["源泉かけ流し"] * proofread.BATCH_SIZE
+    assert gemini.calls == 3   # 壊れた1回 + 半分ずつ2回
+
+
+def test_fast_telops_are_merged_with_neighbor():
+    from telopauto.layout import merge_fast_blocks
+
+    s = LayoutSettings(20, 2, 40)
+    blocks = [
+        {"text": "見たことないですね", "start": 0.0, "end": 0.62, "sent": 0},
+        {"text": "メディアとかで", "start": 0.62, "end": 3.3, "sent": 1},
+        {"text": "次の話です", "start": 5.0, "end": 6.0, "sent": 2},
+    ]
+    out = merge_fast_blocks(blocks, s)
+    assert [b["text"] for b in out] == ["見たことないですね\nメディアとかで", "次の話です"]
+    assert out[0]["start"] == 0.0 and out[0]["end"] == 3.3
+    # 間があいていればまとめない
+    blocks[1]["start"] = 1.5
+    assert len(merge_fast_blocks(blocks, s)) == 3
+    # 1行の設定では、別の文どうしはまとめない
+    assert len(merge_fast_blocks(blocks[:1] + [dict(blocks[1], start=0.62)], LayoutSettings(20, 1, 20))) == 2

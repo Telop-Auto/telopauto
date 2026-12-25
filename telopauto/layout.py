@@ -226,18 +226,77 @@ def layout(
     戻り値: [{"text": "1行目\\n2行目", "start": 秒, "end": 秒}]
     """
     blocks = []
-    for sent in sentences:
+    for si, sent in enumerate(sentences):
         parts = []
         for b in split_sentence(sent, settings, protected_words):
             visible = [c for c in b["chars"] if c["c"] not in "、。" and not c["c"].isspace()]
             ref = visible or b["chars"]
-            parts.append({"text": "\n".join(b["lines"]), "start": ref[0]["s"], "end": ref[-1]["e"]})
+            parts.append({"text": "\n".join(b["lines"]), "start": ref[0]["s"], "end": ref[-1]["e"], "sent": si})
         # 同じ文の中で分けたテロップは、言い終わりで消さずに次のテロップまでつなぐ(v1.5 と同じ)
         for a, b in zip(parts, parts[1:]):
             a["end"] = max(a["end"], b["start"])
         blocks.extend(parts)
     blocks.sort(key=lambda b: b["start"])
+    blocks = merge_fast_blocks(blocks, settings)
+    for b in blocks:
+        b.pop("sent", None)
     return fix_timing(blocks)
+
+
+# 1秒あたりの文字数がこれを超えるテロップは読み切れないので、となりのテロップと1枚にまとめる
+FAST_CPS = 10.0
+# となりのテロップとの間がこれより空いていたら、まとめない(話の切れ目)
+MERGE_MAX_GAP = 0.5
+
+
+def _cps(b: dict) -> float:
+    return len(b["text"].replace("\n", "")) / max(b["end"] - b["start"], 1e-3)
+
+
+def _merged_text(a: dict, b: dict, settings: LayoutSettings) -> Optional[str]:
+    """a と b を1枚にしたときの文字。収まらなければ None。"""
+    la, lb = a["text"].split("\n"), b["text"].split("\n")
+    if len("".join(la + lb)) > settings.block_limit:
+        return None
+    if len(la) + len(lb) <= settings.lines:
+        return "\n".join(la + lb)   # 行はそのまま、上下に重ねる
+    if settings.lines == 1 and a.get("sent") == b.get("sent"):
+        line = "".join(la + lb)      # 1行の設定では、同じ文の中だけ1行につなぐ
+        if len(line) <= settings.max_chars_per_line:
+            return line
+    return None
+
+
+def merge_fast_blocks(blocks: List[dict], settings: LayoutSettings) -> List[dict]:
+    """読むのが速すぎるテロップを、となりのテロップと1枚にまとめる。"""
+    out = [dict(b) for b in blocks]
+    k = 0
+    while k < len(out):
+        b = out[k]
+        if _cps(b) <= FAST_CPS:
+            k += 1
+            continue
+        best = None
+        for j in (k - 1, k + 1):
+            if not 0 <= j < len(out):
+                continue
+            first, second = (out[j], b) if j < k else (b, out[j])
+            if second["start"] - first["end"] > MERGE_MAX_GAP:
+                continue
+            text = _merged_text(first, second, settings)
+            if text is None:
+                continue
+            merged = {"text": text, "start": first["start"], "end": max(first["end"], second["end"]),
+                      "sent": first.get("sent")}
+            if best is None or _cps(merged) < _cps(best[1]):
+                best = (min(j, k), merged)
+        if best is None:
+            k += 1
+            continue
+        i, merged = best
+        out[i : i + 2] = [merged]
+        k = max(i - 1, 0)   # まとめたテロップをもう一度見る
+    return out
 
 
 # 次の字幕までの隙間がこれより短ければ、表示をつないで隙間を作らない(一瞬消えるちらつき防止)
